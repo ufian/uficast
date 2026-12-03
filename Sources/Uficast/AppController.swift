@@ -32,6 +32,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
         panel: aiPanel, runner: AITextRunner(workingDirectory: FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/Uficast/ai-workdir", isDirectory: true)))
     private lazy var settings = SettingsWindowController(model: settingsModel)
+    private static let supportDirectory = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/Uficast", isDirectory: true)
+    /// Its own AI runner: a shared one would cancel a Rewrite in flight, and the reverse.
+    private lazy var tasks = TaskCoordinator(
+        directory: Self.supportDirectory,
+        runner: AITextRunner(workingDirectory: Self.supportDirectory.appendingPathComponent("ai-workdir", isDirectory: true)),
+        launcher: launcher)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -83,7 +90,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
         launcher.onCalculatorChange = { [weak self] state in self?.rememberCalculator(state) }
         launcher.onSelect = { [weak self] entry in self?.launch(entry) }
         launcher.onArgumentSelection = { [weak self] entry in self?.selectArgumentCommand(entry) }
-        launcher.onArgumentSubmit = { [weak self] id, argument in self?.runScript(id: id, argument: argument) }
+        launcher.onArgumentSubmit = { [weak self] id, argument in
+            guard let self, !self.tasks.submit(id: id, text: argument) else { return }
+            self.runScript(id: id, argument: argument)
+        }
+        tasks.onStatus = { [weak self] message in self?.settingsModel.lastActionStatus = message }
+        tasks.start()
         launcher.onOpenSettings = { [weak self] in self?.openSettings() }
         settingsModel.onSave = { [weak self] in self?.saveConfiguration($0) }
         settingsModel.onRefresh = { [weak self] in self?.catalog.refresh() }
@@ -108,6 +120,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
         settingsModel.onSetLoginItem = { [weak self] in self?.setLoginItem($0) }
         settingsModel.onSetLauncherHotkey = { [weak self] in self?.setLauncherHotkey($0) }
         settingsModel.onSetAICommand = { [weak self] in self?.setAICommand($0) }
+        settingsModel.onSetTaskAliases = { [weak self] in self?.setTaskAliases($0) }
         settingsModel.onSetAIHotkey = { [weak self] in self?.setAIHotkey($0, $1) }
         settingsModel.onCreateShortcut = { [weak self] in self?.createShortcut($0) }
         settingsModel.onBeginShortcutRecording = { [weak self] in self?.hotkey.stop() }
@@ -160,7 +173,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
         guard !isTerminating else { return .terminateLater }
         isTerminating = true
         devices.stop()
+        let stoppingTasks = tasks.stop()
         Task {
+            await stoppingTasks.value
             await scriptRunner.cancelAll()
             await pullRequestStore.cancel()
             await scriptRunner.waitUntilIdle()
@@ -290,16 +305,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
     private func launch(_ entry: LauncherEntry) {
         if entry.kind == .builtIn {
             guard let command = BuiltInCommand(entryID: entry.id) else { return }
-            if command == .pullRequests { openPullRequests(); return }
-            guard !settingsModel.isKeepAwakeBusy, !isTerminating else {
-                launcher.showInputError("Keep Awake is updating. Try again.")
-                return
+            switch BuiltInRoute(command) {
+            case .pullRequests: openPullRequests()
+            case .tasks: tasks.openList()
+            case .addTask: tasks.openAdd(alias: entry.alias ?? settingsModel.configuration.effectiveTaskAliases.add)
+            case .keepAwake(let enabled):
+                guard !settingsModel.isKeepAwakeBusy, !isTerminating else {
+                    launcher.showInputError("Keep Awake is updating. Try again.")
+                    return
+                }
+                launcher.dismiss()
+                changeKeepAwake(enabled: enabled)
             }
-            launcher.dismiss()
-            changeKeepAwake(enabled: command.keepsAwake)
             return
         }
-        if entry.kind == .script {
+        if entry.kind == .script || entry.kind == .link {
             guard let command = settingsModel.configuration.scripts.first(where: { $0.entry.id == entry.id && $0.isEnabled }) else { return }
             if command.requiresArgument { launcher.enterArgument(command) }
             else { runScript(id: command.id, argument: nil) }
@@ -319,7 +339,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
 
     private func selectArgumentCommand(_ entry: LauncherEntry) {
         if entry.kind == .builtIn {
-            if BuiltInCommand(entryID: entry.id) == .pullRequests { openPullRequests() }
+            guard let command = BuiltInCommand(entryID: entry.id) else { return }
+            switch BuiltInRoute(command) {
+            case .pullRequests: openPullRequests()
+            case .tasks: tasks.openList()
+            case .addTask: tasks.openAdd(alias: entry.alias ?? settingsModel.configuration.effectiveTaskAliases.add)
+            // Tab on cafe/decafe does nothing; only Enter changes Keep Awake.
+            case .keepAwake: break
+            }
             return
         }
         guard let command = settingsModel.configuration.scripts.first(where: { $0.entry.id == entry.id && $0.isEnabled }),
@@ -343,6 +370,27 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
         }
     }
 
+    /// A link command starts no process: it opens the address at once. The launcher
+    /// closes only after the system accepted the address, so a refusal stays visible.
+    private func openLink(_ command: ScriptCommand, argument: String?) {
+        guard let template = command.url, let url = WebLink.resolve(template: template, argument: argument) else {
+            launcher.showInputError("\(command.name) has no valid web address."); return
+        }
+        guard NSWorkspace.shared.open(url) else {
+            let message = "\(command.name): the system could not open the address."
+            launcher.showInputError(message)
+            settingsModel.lastActionStatus = message
+            return
+        }
+        launcher.dismiss(restoreFocus: false)
+        launcher.recordUse(command.entry.id)
+        // The address and the typed text can be private, so only the name is kept.
+        let message = "\(command.name): opened."
+        settingsModel.recentRuns.insert(message, at: 0)
+        settingsModel.recentRuns = Array(settingsModel.recentRuns.prefix(10))
+        settingsModel.lastActionStatus = message
+    }
+
     private func runScript(id: String, argument: String?) {
         guard let command = settingsModel.configuration.scripts.first(where: { $0.id == id && $0.isEnabled }) else {
             launcher.showInputError("This command is no longer enabled."); return
@@ -353,6 +401,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
         guard command.requiresArgument == (argument != nil) else {
             launcher.showInputError("The command's argument settings changed. Select it again."); return
         }
+        if command.isLink { openLink(command, argument: argument); return }
         settingsModel.activeScripts[id] = command.name
         cancelledScripts.remove(id)
         settingsModel.lastActionStatus = "Running \(command.name)…"
@@ -409,6 +458,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
         guard !settingsModel.isBusy, !settingsModel.isReadOnly else { return }
         var config = settingsModel.configuration
         config.aiText.command = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard config != settingsModel.configuration else { return }
+        do { _ = try config.validated() } catch { settingsModel.status = error.localizedDescription; return }
+        saveConfiguration(config)
+    }
+
+    /// nil returns to the default aliases and the untouched file shape. The saved configuration goes
+    /// through `applyConfiguration`, which rebuilds the launcher entries with the new aliases.
+    private func setTaskAliases(_ aliases: TaskAliases?) {
+        guard !settingsModel.isBusy, !settingsModel.isReadOnly else { return }
+        var config = settingsModel.configuration
+        config.taskAliases = aliases
         guard config != settingsModel.configuration else { return }
         do { _ = try config.validated() } catch { settingsModel.status = error.localizedDescription; return }
         saveConfiguration(config)
@@ -478,7 +538,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
 
     private func updateEntries() {
         settingsModel.catalogEntries = catalog.entries
-        launcher.setEntries(settingsModel.configuration.entries(catalog: catalog.entries) + BuiltInCommand.entries,
+        let builtIns = BuiltInCommand.entries(taskAliases: settingsModel.configuration.effectiveTaskAliases)
+        launcher.setEntries(settingsModel.configuration.entries(catalog: catalog.entries) + builtIns,
                             refreshing: catalog.isRefreshing)
     }
 
@@ -487,6 +548,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuItemValidation
         settingsModel.configuration = configuration
         menuBarClock?.configure(configuration.menuBarClock)
         aiText.command = configuration.aiText.command
+        tasks.command = configuration.aiText.command
         var aiShortcuts: [AITextAction: GlobalShortcut] = [:]
         for action in AITextAction.allCases { aiShortcuts[action] = configuration.aiText.hotkey(for: action) }
         hotkey.configure(launcher: configuration.effectiveLauncherHotkey, ai: aiShortcuts,

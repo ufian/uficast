@@ -2,15 +2,17 @@ import Foundation
 
 public struct LauncherEntry: Identifiable, Hashable, Sendable {
     public enum Kind: String, Codable, Sendable {
-        case application, script, builtIn, calculator, history, pullRequest
+        case application, script, link, builtIn, calculator, history, pullRequest, task
         public var title: String {
             switch self {
             case .application: "Application"
             case .script: "Script"
+            case .link: "Link"
             case .builtIn: "Command"
             case .calculator: "Calculator"
             case .history: "History"
             case .pullRequest: "Pull Request"
+            case .task: "Task"
             }
         }
     }
@@ -53,5 +55,14 @@ public enum SearchText {
     public static func normalize(_ text: String) -> String {
         text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
             .lowercased()
+    }
+}
+
+extension LauncherEntry {
+    /// A row of the launcher task list: the display title and the due (or completion) label.
+    /// The id holds only the task id, so task text never reaches usage records.
+    public static func task(_ task: TaskItem, label: TaskDueLabel) -> LauncherEntry {
+        LauncherEntry(id: "task:\(task.id.uuidString)", name: task.displayTitle, kind: .task,
+                      fileURL: URL(string: "uficast://task/\(task.id.uuidString)")!, alias: label.text)
     }
 }

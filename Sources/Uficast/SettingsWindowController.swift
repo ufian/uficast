@@ -46,6 +46,7 @@ final class SettingsModel: ObservableObject {
     @Published var hotkeyErrors: [String: String] = [:]
     var onSetLauncherHotkey: ((GlobalShortcut?) -> Void)?
     var onSetAICommand: ((String) -> Void)?
+    var onSetTaskAliases: ((TaskAliases?) -> Void)?
     var onSetAIHotkey: ((AITextAction, GlobalShortcut?) -> Void)?
     var onCreateShortcut: ((AITextAction) -> Void)?
     @Published var shortcutGuide: AITextAction?
@@ -56,7 +57,7 @@ final class SettingsModel: ObservableObject {
     var entries: [LauncherEntry] {
         let queries = KeyboardLayoutSearch.variants(query)
         return configuration.entries(catalog: catalogEntries).filter { entry in
-            guard filter == "All" || (filter == "Apps" ? entry.kind == .application : entry.kind == .script) else { return false }
+            guard filter == "All" || (filter == "Apps" ? entry.kind == .application : (entry.kind == .script || entry.kind == .link)) else { return false }
             if queries == [""] { return true }
             let name = SearchText.normalize(entry.name)
             let alias = SearchText.normalize(entry.alias ?? "")
@@ -208,6 +209,7 @@ private struct SettingsView: View {
                 Menu {
                     Button("Add Script Folder…") { model.onAddScriptFolder?() }
                     Button("Add Script…") { model.scriptDraft = ScriptCommand(name: "New Script", path: "", interpreter: "/bin/zsh") }
+                    Button("Add Link…") { model.scriptDraft = ScriptCommand(name: "New Link", path: "", url: "https://") }
                     Button("Add Application…") { model.onAddApp?() }
                 } label: { Image(systemName: "plus") }
                     .disabled(model.isBusy || model.isReadOnly)
@@ -244,11 +246,11 @@ private struct SettingsView: View {
                     HStack(spacing: 12) {
                         if entry.kind == .application {
                             Image(nsImage: icons.icon(for: entry.fileURL) ?? NSImage()).resizable().scaledToFit().frame(width: 24, height: 24)
-                        } else { Image(systemName: "terminal.fill").frame(width: 24).foregroundStyle(.secondary) }
+                        } else { Image(systemName: entry.kind == .link ? "globe" : "terminal.fill").frame(width: 24).foregroundStyle(.secondary) }
                         Text(entry.name).lineLimit(1)
                     }.padding(.vertical, 5)
                 }.width(min: 230, ideal: 340)
-                TableColumn("Type") { Text($0.kind == .application ? "Application" : "Script").foregroundStyle(.secondary) }
+                TableColumn("Type") { Text($0.kind == .application ? "Application" : $0.kind.title).foregroundStyle(.secondary) }
                     .width(min: 90, ideal: 110)
                 TableColumn("Alias") { entry in
                     AliasEditor(entry: entry, onCommit: { model.saveAlias($0, for: entry) })
@@ -277,7 +279,7 @@ private struct SettingsView: View {
                     Text("Alias").foregroundStyle(.secondary)
                     AliasEditor(entry: selected, onCommit: { model.saveAlias($0, for: selected) })
                         .frame(width: 150, height: 24).disabled(model.isBusy || model.isReadOnly)
-                    if selected.kind == .script {
+                    if selected.kind == .script || selected.kind == .link {
                         Button("Edit…") { model.scriptDraft = model.configuration.scripts.first { $0.entry.id == selected.id } }
                             .disabled(model.isBusy || model.isReadOnly)
                         Button("Delete", role: .destructive) {
@@ -341,6 +343,7 @@ private struct SettingsView: View {
                 launcherCard
                 MenuBarClockSettings(model: model)
                 powerCard
+                TaskSettings(model: model)
             }.frame(maxWidth: .infinity)
             VStack(spacing: 14) {
                 AITextSettings(model: model)
